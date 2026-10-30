@@ -358,10 +358,10 @@ function _cxone_dast_get_api_files() {
     --header "CorrelationId: ${CORRELATION_ID}"
   )
 
+  echo "OpenAPI file was successfully updated"
+
   echo "Using OpenAPI definition file(s):"
   jq -r .apiFiles[].apiFileName <<< "$get_api_files" | sed -r 's/^/ - /g'
-
-  echo "OpenAPI file was successfully updated"
 }
 
 function _cxone_dast_validate_openapi() {
