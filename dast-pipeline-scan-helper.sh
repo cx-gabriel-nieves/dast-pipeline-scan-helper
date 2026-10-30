@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # CxOne DAST Environment and Scan Initation Script
+# v1.2
 # 
 #  The following script will create an environment if it doesn't exist, then initiate a scan.
 #  If the environment already exists, it will simply initiate a scan.
@@ -24,12 +25,16 @@
 # - CX_DAST_TARGET_URL - web application url, target URL to be scanned
 
 # Optional environment variables:
-# - CX_DAST_LOCAL_SCAN - set to 1 to use CLI-based scan even if public scanning is available
+# - CX_DAST_LOCAL_SCAN - set to 1 to use CLI-based scan even if public scanning is available. 
+#                      - This should be set to 1 if running a private scan and not using a tunnel
 # - CX_DAST_TUNNEL - tunnel name to use for dast scan. setting this will change the scan to use a private scan
 #                  - when using a tunnel, it should have been created in CxOne UI in advance
 #                  - if a scan was initially set up to be public and a tunnel is added afterwards, the scan will be initiated through CLI
 # - CX_DAST_FAIL_THRESHOLD - Lowest severity to fail execution (all, info, low, medium, high, critical)
 #                          - When using local scan, this is processed through the DAST-CLI natively
+# - CX_DAST_OPENAPI_PATH - Specify a path to an openapi file to import into the environment 
+#                        - Takes priority over CX_DAST_OPENAPI_URL
+# - CX_DAST_OPENAPI_URL - Specify a path to an openapi file's URL to import into the environment
 # 
 # 
 # On top of the environment variables, there are some customization options below if you want to use the repo name for the environment name or if you want to use a JWT token.
@@ -108,9 +113,11 @@ readonly CORRELATION_ID=$(uuidgen)
 declare jwt_token=""
 declare access_token=""
 declare environment_id=""
+declare environment_details=""
 declare is_public=""
 declare env_name_uri_encoded=""
 declare env_domain_uri_encoded=""
+declare auth_session_id=""
 declare -i scan_status_interval=15
 declare -i watch_cloud_scan=1
 declare -i cloud_scan_success=0
@@ -151,9 +158,22 @@ function _variable_sanity_check() {
   env_domain_uri_encoded="$(printf "$CX_DAST_TARGET_URL" | tr -d '\n' | sed -r 's/^\s+//g; s/\s+$//g' | jq -sRr @uri)"
 }
 
+function _cxone_scan_is_public() {
+  # If local scan mode is specified, do not treat it as public
+  [ -n "$CX_DAST_LOCAL_SCAN" -a "$CX_DAST_LOCAL_SCAN" = 1 ] && return 1
+
+  # If a tunnel is specified, treat it as a public scan
+  [ -n "$CX_DAST_TUNNEL" ] && return 0
+
+  [ "$is_public" = 1 ] && return 1
+
+  # In all other conditions, treat it as internal
+  return 0
+}
+
 function _cxone_dast_generate_token() {
   curl --silent --show-error --request POST \
-    --url "$CX_BASE_AUTH_URI/auth/realms/$CX_TENANT/protocol/openid-connect/token" \
+    --url "${CX_BASE_AUTH_URI}/auth/realms/${CX_TENANT}/protocol/openid-connect/token" \
     --header 'Accept: application/json' \
     --header 'Content-Type: application/x-www-form-urlencoded' \
     --header "CorrelationId: ${CORRELATION_ID}" \
@@ -169,10 +189,32 @@ function _cxone_dast_get_access_token() {
   access_token=$(jq -r .access_token <<< "$gen_token")
 }
 
+function _cxone_dast_get_env() {
+  local target_environment_id=""
+
+  if [ -n "$1" ]; then
+    target_environment_id="$1"
+  elif [ -n "$environment_id" ]; then
+    target_environment_id="$environment_id"
+  else
+    echo "No target environment ID set" >&2
+    return 1
+  fi
+
+  echo "Getting details for: ${target_environment_id}" >&2
+
+  environment_details="$(curl --silent --show-error --request GET \
+    --url "${CX_BASE_URI}/api/dast/scans/environment/${target_environment_id}" \
+    --header 'Accept: text/plain; charset=utf-8' \
+    --header "Authorization: Bearer $access_token" \
+    --header 'Content-Type: application/json' \
+    --header "CorrelationId: ${CORRELATION_ID}")"
+}
+
 function _cxone_dast_check_for_env() {
   search_for_environment=$(
     curl --silent --show-error --globoff --request GET \
-      --url "$CX_BASE_URI/api/dast/scans/environments?match[domain]=${env_name_uri_encoded}&match[url]=${env_domain_uri_encoded}" \
+      --url "${CX_BASE_URI}/api/dast/scans/environments?match[domain]=${env_name_uri_encoded}&match[url]=${env_domain_uri_encoded}" \
       --header 'Accept: text/plain; charset=utf-8' \
       --header "Authorization: Bearer $access_token" \
       --header 'Content-Type: application/json' \
@@ -201,7 +243,7 @@ function _cxone_dast_check_for_env() {
 
 function _cxone_dast_create_env_web() {
   curl --silent --show-error --request POST \
-    --url "$CX_BASE_URI/api/dast/scans/environment" \
+    --url "${CX_BASE_URI}/api/dast/scans/environment" \
     --header 'Accept: text/plain; charset=utf-8' \
     --header "Authorization: Bearer $access_token" \
     --header 'Content-Type: application/json' \
@@ -213,14 +255,14 @@ function _cxone_dast_create_env_web() {
       \"projectIds\": [],
       \"tags\": [],
       \"groups\": [],
-      \"isPublic\": $([ -n "$CX_DAST_TUNNEL" ] && echo "true" || echo "false"),
+      \"isPublic\": $(_cxone_scan_is_public && echo "true" || echo "false"),
       \"hasAuth\": false
     }"
 }
 
 function _cxone_dast_create_env_api() {
   curl --silent --show-error --request POST \
-    --url "$CX_BASE_URI/api/dast/scans/environment" \
+    --url "${CX_BASE_URI}/api/dast/scans/environment" \
     --header 'Accept: text/plain; charset=utf-8' \
     --header "Authorization: Bearer $access_token" \
     --header 'Content-Type: application/json' \
@@ -228,22 +270,22 @@ function _cxone_dast_create_env_api() {
     --data "{
       \"domain\": \"$CX_DAST_ENV_NAME\",
       \"url\": \"$CX_DAST_TARGET_URL\",
-      \"scanType\": \"API\",
+      \"scanType\": \"DASTAPI\",
       \"projectIds\": [],
       \"tags\": [],
       \"groups\": [],
-      \"isPublic\": $([ -n "$CX_DAST_TUNNEL" ] && echo "true" || echo "false"),
+      \"isPublic\": $(_cxone_scan_is_public && echo "true" || echo "false"),
       \"hasAuth\": false
     }"
 }
 
-function _cxone_dast_set_env_noauth() {
-  local auth_session_id=$(uuidgen)
+function _cxone_dast_start_auth_session() {
+  auth_session_id=$(uuidgen)
   echo "Setting env to not use auth (Session ID: $auth_session_id)"
 
   echo "Starting auth session"
   local start_auth_session=$(curl --silent --show-error --request POST \
-    --url "$CX_BASE_URI/api/dast/scans/authSession" \
+    --url "${CX_BASE_URI}/api/dast/scans/authSession" \
     --header 'Accept: text/plain; charset=utf-8' \
     --header "Authorization: Bearer $access_token" \
     --header 'Content-Type: application/json' \
@@ -252,14 +294,23 @@ function _cxone_dast_set_env_noauth() {
   )
 
   if [ "$start_auth_session" != "null" ]; then
+    _cxone_dast_end_auth_session
     echo "Error: Got unexpected result when starting auth session" >&2
     echo $start_auth_session >&2
     exit 84
   fi
+}
+
+function _cxone_dast_end_auth_session() {
+  auth_session_id=""
+}
+
+function _cxone_dast_set_env_noauth() {
+  _cxone_dast_start_auth_session
 
   echo "Disabling auth"
   local disable_env_auth=$(curl --silent --show-error --request PUT \
-    --url "$CX_BASE_URI/api/dast/scans/authSession/${environment_id}/noAuth" \
+    --url "${CX_BASE_URI}/api/dast/scans/authSession/${environment_id}/noAuth" \
     --header 'Accept: text/plain; charset=utf-8' \
     --header "Authorization: Bearer $access_token" \
     --header 'Content-Type: application/json' \
@@ -268,17 +319,99 @@ function _cxone_dast_set_env_noauth() {
   )
 
   if [ "$disable_env_auth" != "null" ]; then
-    echo "Error: Got unexpected result when starting auth session" >&2
+    _cxone_dast_end_auth_session
+    echo "Error: Got unexpected result when setting no auth" >&2
     echo $disable_env_auth >&2
     exit 84
   fi
+}
+
+function _cxone_dast_update_openapi() {
+  _cxone_dast_get_env
+
+  local lastSessionId=$(jq -r .lastAuthUUID <<< "$environment_details")
+  if ! _cxone_dast_get_api_files "$lastSessionId"; then
+    exit 1
+  fi
+}
+
+function _cxone_dast_get_api_files() {
+  if [ -z "$1" ]; then
+    echo "_cxone_dast_get_api_files(): No session ID was provided" >&2
+    return 1
+  fi
+
+  local lastSessionId="$1"
+
+  update_file=$(_cxone_dast_upload_openapi "$lastSessionId")
+
+  if ! jq . <<< "$update_file" >/dev/null 2>/dev/null; then
+    echo "Upload failed: $update_file" >&2
+    exit 2
+  fi
+  
+  local get_api_files=$(curl --silent --show-error --request GET \
+    --url "${CX_BASE_URI}/api/dast/scans/authSession/${environment_id}/apiFilesData?authSessionUUID=${lastSessionId}" \
+    --header 'Accept: text/plain; charset=utf-8' \
+    --header "Authorization: Bearer $access_token" \
+    --header 'Content-Type: application/json' \
+    --header "CorrelationId: ${CORRELATION_ID}"
+  )
+
+  echo "Using OpenAPI definition file(s):"
+  jq -r .apiFiles[].apiFileName <<< "$get_api_files" | sed -r 's/^/ - /g'
+
+  echo "OpenAPI file was successfully updated"
+}
+
+function _cxone_dast_validate_openapi() {
+  local validate_api_file=$(curl --silent --show-error --request PUT \
+    --url "${CX_BASE_URI}/api/dast/scans/authSession/apiFile/validate" \
+    --header 'Accept: text/plain; charset=utf-8' \
+    --header "Authorization: Bearer $access_token" \
+    --header "CorrelationId: ${CORRELATION_ID}" \
+    --form APIType=OPENAPI \
+    --form APIFile="$1"
+  )
+}
+
+function _cxone_dast_upload_openapi() {
+  if [ -z "$1" ]; then
+    echo "_cxone_dast_upload_openapi(): No session ID was provided" >&2
+    return 1
+  fi
+
+  local lastSessionId="$1"
+  local filePath=""
+
+  if [ -n "$CX_DAST_OPENAPI_PATH" ]; then
+    filePath="$CX_DAST_OPENAPI_PATH"
+  elif [ -n "$CX_DAST_OPENAPI_URL" ]; then
+    wget "$CX_DAST_OPENAPI_URL" -O "/tmp/openapi.yaml"
+    filePath="/tmp/openapi.yaml"
+  else
+    echo "_cxone_dast_upload_openapi(): OpenAPI file was not specified" >&2
+    return 1
+  fi
+
+  curl --silent --show-error --request PUT \
+    --url "${CX_BASE_URI}/api/dast/scans/authSession/apiFiles" \
+    --header 'Accept: text/plain; charset=utf-8' \
+    --header "Authorization: Bearer $access_token" \
+    --header "CorrelationId: ${CORRELATION_ID}" \
+    --form EnvironmentID=$environment_id \
+    --form AuthSessionUUID="$lastSessionId" \
+    --form files="@${filePath}" \
+    --form apiTypes=OPENAPI \
+    --form apiVariables="" \
+    --form apiUrls=""
 }
 
 function _cxone_dast_set_env_tunnel() {
   echo "Setting env to use tunnel \"$CX_DAST_TUNNEL\""
   
   local get_tunnels=$(curl --silent --show-error --request GET \
-    --url "$CX_BASE_URI/api/dast/scans/tunnels" \
+    --url "${CX_BASE_URI}/api/dast/scans/tunnels" \
     --header 'Accept: text/plain; charset=utf-8' \
     --header "Authorization: Bearer $access_token" \
     --header "CorrelationId: ${CORRELATION_ID}"
@@ -294,7 +427,7 @@ function _cxone_dast_set_env_tunnel() {
   local tunnel_id=$(jq -r ".id" <<< "$selected_tunnel")
   
   local update_tunnel=$(curl --silent --show-error --request PUT \
-    --url "$CX_BASE_URI/api/dast/scans/environment" \
+    --url "${CX_BASE_URI}/api/dast/scans/environment" \
     --header 'Accept: text/plain; charset=utf-8' \
     --header "Authorization: Bearer $access_token" \
     --header 'Content-Type: application/json' \
@@ -318,7 +451,7 @@ function verify_uuid_format() {
 function _cxone_dast_run_cloud_scan() {
   # run_scan returns the scan ID when it executes correctly
   local run_scan=$(curl --silent --show-error --request POST \
-    --url "$CX_BASE_URI/api/dast/scans/publicScan" \
+    --url "${CX_BASE_URI}/api/dast/scans/publicScan" \
     --header "Authorization: Bearer $access_token" \
     --header "Content-type: application/json" \
     --header "CorrelationId: ${CORRELATION_ID}" \
@@ -327,7 +460,7 @@ function _cxone_dast_run_cloud_scan() {
   if verify_uuid_format "$run_scan"; then
     cloud_scan_running=1
     echo "Scan is now running in the background. (ID: $run_scan)"
-    echo "Go to $CX_BASE_URI/applicationsAndProjects/environments/${environment_id}/overview?tab=scan-history to check its progress"
+    echo "Go to ${CX_BASE_URI}/applicationsAndProjects/environments/${environment_id}/overview?tab=scan-history to check its progress"
 
     # Wait for scan to complete
     echo "Watching scan status. Script will check every $scan_status_interval seconds"
@@ -402,7 +535,7 @@ function _cxone_dast_run_local_scan() {
 function watch_scan() {
   local scan_id="$1"
   local get_scan=$(curl --silent --show-error \
-    --url "$CX_BASE_URI/api/dast/scans/scan/$scan_id" \
+    --url "${CX_BASE_URI}/api/dast/scans/scan/$scan_id" \
     --header "Authorization: Bearer $access_token" \
     --header "CorrelationId: ${CORRELATION_ID}")
 
@@ -449,7 +582,7 @@ function parse_online_results() {
   local scan_id="$1"
 
   local get_scan=$(curl --silent --show-error \
-    --url "$CX_BASE_URI/api/dast/scans/scan/$scan_id" \
+    --url "${CX_BASE_URI}/api/dast/scans/scan/$scan_id" \
     --header "Authorization: Bearer $access_token" \
     --header "CorrelationId: ${CORRELATION_ID}")
 
@@ -522,8 +655,13 @@ function _cxone_dast_main() {
       exit 83
     fi
   else
-    echo "No existing env. Creating"
-    environment_id=$(_cxone_dast_create_env_web)
+    echo "No existing env. Creating."
+
+    if [ -n "$CX_DAST_OPENAPI_PATH" -o -n "$CX_DAST_OPENAPI_URL" ]; then
+      environment_id=$(_cxone_dast_create_env_api)
+    else
+      environment_id=$(_cxone_dast_create_env_web)
+    fi
 
     if ! verify_uuid_format "$environment_id"; then
       echo "Error: Environment ID is invalid!" >&2
@@ -536,11 +674,18 @@ function _cxone_dast_main() {
     _cxone_dast_check_for_env # Refresh env status from CxOne
   fi
 
+  # The tunnel can be used for both cloud and CLI-based (local) scans, so this should be left here
   if [ -n "$CX_DAST_TUNNEL" ]; then
+    echo "Setting up tunnel"
     _cxone_dast_set_env_tunnel
   fi
 
-  if [ "$is_public" = "false" -o "$CX_DAST_LOCAL_SCAN" = 1 ]; then
+  if [ -n "$CX_DAST_OPENAPI_PATH" -o -n "$CX_DAST_OPENAPI_URL" ]; then
+    echo "Setting up OpenAPI"
+    _cxone_dast_update_openapi
+  fi
+
+  if ! _cxone_scan_is_public; then
     [ "$CX_DAST_LOCAL_SCAN" = 1 ] && echo "CX_DAST_LOCAL_SCAN is enabled. Running as local DAST-CLI scan."
     _cxone_dast_run_local_scan
   else
