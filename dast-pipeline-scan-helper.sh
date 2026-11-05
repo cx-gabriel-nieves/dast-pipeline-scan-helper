@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # CxOne DAST Environment and Scan Initation Script
-# v1.2
+# v1.3
 # 
 #  The following script will create an environment if it doesn't exist, then initiate a scan.
 #  If the environment already exists, it will simply initiate a scan.
@@ -14,27 +14,35 @@
 # The bulk of the configuration is handled via environment variables, documented below.
 
 # Required auth-related environment variables:
-# - CX_CLIENT_ID - CxOne oauth client_id
-# - CX_CLIENT_SECRET - CxOne oauth client_secret
-# - CX_TENANT - CxOne tenant name
-# - CX_BASE_URI - the link to cxone (i.e. https://ast.checkmarx.net, https://us.ast.checkmarx.net)
-# - CX_BASE_AUTH_URI - the link to cxone (i.e. https://iam.checkmarx.net, https://us.iam.checkmarx.net)
+#  [Oauth Client-based Authentication]
+#    CX_CLIENT_ID     - CxOne oauth client_id
+#    CX_CLIENT_SECRET - CxOne oauth client_secret
+#    CX_TENANT        - CxOne tenant name
+#    CX_BASE_URI      - the link to cxone (i.e. https://ast.checkmarx.net, https://us.ast.checkmarx.net)
+#    CX_BASE_AUTH_URI - the link to cxone (i.e. https://iam.checkmarx.net, https://us.iam.checkmarx.net)
+# 
+#  [API Key-based Authentication]
+#    CX_APIKEY        - CxOne API key
 
 # Required DAST environment-related environment variables:
-# - CX_DAST_ENV_NAME - the name of the environment to be created. If this is to be set to the repository name, then uncomment the line in the repository matching section of the customization section
-# - CX_DAST_TARGET_URL - web application url, target URL to be scanned
+#   CX_DAST_ENV_NAME   - the name of the environment to be created. If this is to be set to the repository name, then uncomment the line in the repository matching section of the customization section
+#   CX_DAST_TARGET_URL - web application url, target URL to be scanned
 
 # Optional environment variables:
-# - CX_DAST_LOCAL_SCAN - set to 1 to use CLI-based scan even if public scanning is available. 
+#   CX_DAST_LOCAL_SCAN - set to 1 to use CLI-based scan even if public scanning is available. 
 #                      - This should be set to 1 if running a private scan and not using a tunnel
-# - CX_DAST_TUNNEL - tunnel name to use for dast scan. setting this will change the scan to use a private scan
-#                  - when using a tunnel, it should have been created in CxOne UI in advance
-#                  - if a scan was initially set up to be public and a tunnel is added afterwards, the scan will be initiated through CLI
-# - CX_DAST_FAIL_THRESHOLD - Lowest severity to fail execution (all, info, low, medium, high, critical)
-#                          - When using local scan, this is processed through the DAST-CLI natively
-# - CX_DAST_OPENAPI_PATH - Specify a path to an openapi file to import into the environment 
+# 
+#   CX_DAST_TUNNEL     - tunnel name to use for dast scan. setting this will change the scan to use a private scan
+#                      - when using a tunnel, it should have been created in CxOne UI in advance
+#                      - if a scan was initially set up to be public and a tunnel is added afterwards, the scan will be initiated through CLI
+# 
+#   CX_DAST_FAIL_THRESHOLD - Lowest severity to fail execution (all, info, low, medium, high, critical).
+#                          - when using local scan, this is processed through the DAST-CLI natively
+# 
+#   CX_DAST_OPENAPI_PATH - Specify a path to an openapi file to import into the environment 
 #                        - Takes priority over CX_DAST_OPENAPI_URL
-# - CX_DAST_OPENAPI_URL - Specify a path to an openapi file's URL to import into the environment
+# 
+#   CX_DAST_OPENAPI_URL - Specify a path to an openapi file's URL to import into the environment
 # 
 # 
 # On top of the environment variables, there are some customization options below if you want to use the repo name for the environment name or if you want to use a JWT token.
@@ -124,25 +132,35 @@ declare -i cloud_scan_success=0
 declare cloud_scan_status=""
 declare -i auth_failures=0
 declare -i final_exit_code=0
+declare -i use_apikey=0
 
 function _variable_sanity_check() {
-  local missing_var=0
+  local missing_conf_var=0
+  local missing_auth_var=0
+  local -a missing_auth_variables=()
   local bad_var=0
   
-  [ -n "$CX_DAST_ENV_NAME" ] || { echo "Error: Script does not have an environment name set. If using in an Azure pipeline, then uncomment the CX_DAST_ENV_NAME line" >&2; missing_var=1; }
+  # Check required auth vars
+  if [ -n "$CX_APIKEY" ]; then
+    use_apikey=1
+    _cxone_parse_apikey || missing_auth_var=1
+  else
+    for var_name in CX_CLIENT_ID CX_CLIENT_SECRET CX_TENANT CX_BASE_URI CX_BASE_AUTH_URI; do
+      [ -z "$(eval echo "\$$var_name")" ] && { echo "Error: Required variable \"$var_name\" is not set" >&2; missing_auth_var=1; }
+    done
+  fi
 
-  [ -n "$CX_DAST_LOCAL_SCAN" ] || { echo "Warning: Optional variable \"CX_DAST_LOCAL_SCAN\" is not set. Defaulting to 0." >&2; CX_DAST_LOCAL_SCAN=0; }
+  [ $missing_auth_var -eq 1 ] && { echo "There are missing required authentication variables. Exiting." >&2; exit 81; }
 
-  # I wish I could just write a loop for this but due to AD pipline limitations, I can't
-  [ -n "$CX_CLIENT_ID" ] || { echo "Error: Required variable \"CX_CLIENT_ID\" is not set" >&2; missing_var=1; }
-  [ -n "$CX_CLIENT_SECRET" ] || { echo "Error: Required variable \"CX_CLIENT_SECRET\" is not set" >&2; missing_var=1; }
-  [ -n "$CX_TENANT" ] || { echo "Error: Required variable \"CX_TENANT\" is not set" >&2; missing_var=1; }
-  [ -n "$CX_BASE_URI" ] || { echo "Error: Required variable \"CX_BASE_URI\" is not set" >&2; missing_var=1; }
-  [ -n "$CX_BASE_AUTH_URI" ] || { echo "Error: Required variable \"CX_BASE_AUTH_URI\" is not set" >&2; missing_var=1; }
-  [ -n "$CX_DAST_TARGET_URL" ] || { echo "Error: Required variable \"CX_DAST_TARGET_URL\" is not set" >&2; missing_var=1; }
-  [ -n "$CX_DAST_TUNNEL" ] || { echo "Warning: Optional variable \"CX_DAST_TUNNEL\" is not set" >&2; }
+  # Check required conf vars
+  [ -z "$CX_DAST_ENV_NAME" ] && { echo "Error: Script does not have an environment name set. If using in an Azure pipeline, then uncomment the CX_DAST_ENV_NAME line" >&2; missing_conf_var=1; }
+  [ -z "$CX_DAST_TARGET_URL" ] && { echo "Error: Required variable \"CX_DAST_TARGET_URL\" is not set" >&2; missing_conf_var=1; }
+  
+  # Check optional conf vars
+  [ -z "$CX_DAST_LOCAL_SCAN" ] && { echo "Warning: Optional variable \"CX_DAST_LOCAL_SCAN\" is not set. Defaulting to 0." >&2; CX_DAST_LOCAL_SCAN=0; }
+  [ -z "$CX_DAST_TUNNEL" ] && { echo "Warning: Optional variable \"CX_DAST_TUNNEL\" is not set" >&2; }
 
-  [ $missing_var -eq 1 ] && { echo "There are missing required variables. Exiting." >&2; exit 81; }
+  [ $missing_conf_var -eq 1 ] && { echo "There are missing required authentication variables. Exiting." >&2; exit 81; }
 
   # Protection from bad CxOne hosts since curl errors are suppressed in later functions
   local test_base_uri=$(curl --silent --show-error "$CX_BASE_URI" -o /dev/null 2>&1)
@@ -171,7 +189,51 @@ function _cxone_scan_is_public() {
   return 0
 }
 
+function _cxone_parse_apikey() {
+  local key_info="$(cut -d. -f2 <<< "$CX_APIKEY" | base64 -d)"
+  if [ $? -ne 0 ]; then
+    echo "Error: Failed to parse out key data" >&2
+    return 1
+  fi
+
+  local issue_url=$(jq -r .iss <<< "$key_info")
+  
+  export CX_CLIENT_ID=$(jq -r .azp <<< "$key_info")
+  echo "[API Key Parse] clientId: $CX_CLIENT_ID"
+  
+  export CX_CLIENT_SECRET=$CX_APIKEY
+  echo "[API Key Parse] clientSecret: [redacted]"
+  
+  export CX_TENANT=$(grep -Po '[^/]+$' <<< "$issue_url")
+  echo "[API Key Parse] tenant: $CX_TENANT"
+  
+  export CX_BASE_AUTH_URI=$(grep -Po '^https://[^/]+' <<< "$issue_url")
+  echo "[API Key Parse] baseAuthUri: $CX_BASE_AUTH_URI"
+
+  export CX_BASE_URI=$(grep -Po '^https://[^/]+' <<< "$issue_url" | sed 's/iam\./ast\./')
+  echo "[API Key Parse] baseUri: $CX_BASE_URI"
+}
+
 function _cxone_dast_generate_token() {
+  if [ $use_apikey -eq 1 ]; then
+    echo "Generating auth token using API key" >&2
+    _cxone_dast_generate_token_apikey
+  else
+    echo "Generating auth token using oauth client" >&2
+    _cxone_dast_generate_token_oauth
+  fi
+}
+
+function _cxone_dast_generate_token_apikey() {
+  curl --silent --show-error --request POST \
+    --url "${CX_BASE_AUTH_URI}/auth/realms/${CX_TENANT}/protocol/openid-connect/token" \
+    --header 'Accept: application/json' \
+    --header 'Content-Type: application/x-www-form-urlencoded' \
+    --header "CorrelationId: ${CORRELATION_ID}" \
+    --data "grant_type=refresh_token&client_id=$CX_CLIENT_ID&refresh_token=$CX_CLIENT_SECRET"
+}
+
+function _cxone_dast_generate_token_oauth() {
   curl --silent --show-error --request POST \
     --url "${CX_BASE_AUTH_URI}/auth/realms/${CX_TENANT}/protocol/openid-connect/token" \
     --header 'Accept: application/json' \
@@ -183,7 +245,7 @@ function _cxone_dast_generate_token() {
 function _cxone_dast_get_access_token() {
   local gen_token=$(_cxone_dast_generate_token)
   if ! grep -q Bearer <<< "$gen_token"; then
-    echo -e "Failed to generate token:\n$gen_token" >&2
+    echo -e "Error: Failed to generate token:\n$gen_token" >&2
     exit 81
   fi
   access_token=$(jq -r .access_token <<< "$gen_token")
@@ -330,6 +392,13 @@ function _cxone_dast_update_openapi() {
   _cxone_dast_get_env
 
   local lastSessionId=$(jq -r .lastAuthUUID <<< "$environment_details")
+
+  if [ -z "$lastSessionId" ]; then
+    echo "There's no previous auth session"
+    _cxone_dast_start_auth_session
+    lastSessionId="$auth_session_id"
+  fi
+
   if ! _cxone_dast_get_api_files "$lastSessionId"; then
     exit 1
   fi
@@ -387,10 +456,24 @@ function _cxone_dast_upload_openapi() {
   if [ -n "$CX_DAST_OPENAPI_PATH" ]; then
     filePath="$CX_DAST_OPENAPI_PATH"
   elif [ -n "$CX_DAST_OPENAPI_URL" ]; then
-    wget "$CX_DAST_OPENAPI_URL" -O "/tmp/openapi.yaml"
-    filePath="/tmp/openapi.yaml"
-  else
+    # Since we don't know whether the API file will be a .json or .yaml, download the file
+    # into a temporary directory, then find the file afterwards. This addes the benefit of
+    # restricting the file types to being a .json or .yaml file.
+    local tmpDir=$(mktemp -d)
+    cd "$tmpDir"
+    wget --content-disposition "$CX_DAST_OPENAPI_URL"
+    local findDownloadedFile="$(find "$PWD" -name '*.json' -o -name '*.yaml')"
+    cd -
+    [ -f "$findDownloadedFile" ] && CX_DAST_OPENAPI_PATH="$downloaded_file"
+  fi
+
+  if [ -z "$CX_DAST_OPENAPI_PATH" ]; then
     echo "_cxone_dast_upload_openapi(): OpenAPI file was not specified" >&2
+    return 1
+  fi
+
+  if [ ! -f "$CX_DAST_OPENAPI_PATH" ]; then
+    echo "_cxone_dast_upload_openapi(): OpenAPI file was not found at path \"$CX_DAST_OPENAPI_PATH\"" >&2
     return 1
   fi
 
