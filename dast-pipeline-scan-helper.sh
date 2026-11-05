@@ -79,30 +79,59 @@ declare -ir use_jwt_token=0
 function generate_jwt_token() {
   # --- Start example token generation function
 
-  # Step 1: Issue a request to a token API endpoint with the required credentials
+  # [Step 1]
+  # Issue a request to a token API endpoint with the required credentials
   local jwt_req=$(curl \
     --silent \
+    -w "\n%{http_code}" \
     --data '{"client_id":"test","client_secret":"test"}' \
     -H "Content-type: application/json" \
-    https://dast.cx.gaben.link/auth/json/token)
-  
-  # Step 2: if there's a response code you can check to see if the response is valid, then retrieve it
-  local jwt_code=$(jq -r .errorCode <<< "$jwt_req")
+    https://dast.cx.gaben.link/auth/json/token
+  )
 
-  # Step 3: If the response code is valid, then proceed
-  if [ $jwt_code -eq 0 ]; then
+  # This returns a response:
+  # {
+  #   "errorCode": 0,
+  #   "errorMsg": "Success. To continue with token testing, grab {%json:token.token%} to in session management and query \/api\/whoami",
+  #   "token": {
+  #       "type": "Bearer",
+  #       "token": "dGVzdA==",
+  #       "expires": 0
+  #   }
+  # }
+  # 200
+
+  # Get the last line
+  local -i status_code=$(tail -n1 <<< "$jwt_req")
+  
+  # Get all but the last line which contains the status code
+  local jwt_res=$(sed '$ d' <<< "$jwt_req")
+  
+
+  # [Step 2]
+  # if there's a response code you can check to see if the response is valid, then retrieve it
+  local jwt_errorCode=$(jq -r .errorCode <<< "$jwt_res")
+
+
+  # [Step 3]
+  # If the response code is valid, then proceed
+  if [ $jwt_errorCode -eq 0 -a $status_code -eq 200 ]; then
     echo "Successfully generated jwt"
 
-    # Step 4a: Parse out the token information from the JSON response
-    local generated_jwt_token_type=$(jq -r .token.type <<< "$jwt_req")
-    local generated_jwt_token_value=$(jq -r .token.token <<< "$jwt_req")
+    # [Step 4a]
+    # Parse out the token information from the JSON response
+    local generated_jwt_token_type=$(jq -r .token.type <<< "$jwt_res")
+    local generated_jwt_token_value=$(jq -r .token.token <<< "$jwt_res")
 
-    # Step 5: Assign the resulting token to jwt_token. The jwt_token variable will be pulled to use for the authorization header
+    # [Step 5]
+    # Assign the resulting token to jwt_token. The jwt_token variable will be pulled to use for the authorization header
+    # Ensure that jwt_token is not a 'local' variable so it can be read from the rest of the script
     jwt_token="${generated_jwt_token_type} ${generated_jwt_token_value}"
 
-  # Step 4b: If response code is invalid, error out the script
+  # [Step 4b]
+  # If response code is invalid, error out the script
   else
-    echo "Error: Failed to generate jwt token" >&2
+    echo -e "Error: Failed to generate jwt token\n$jwt_res" >&2
     exit 81
   fi
 
