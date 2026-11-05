@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # CxOne DAST Environment and Scan Initation Script
-# v1.3
+#   Version: 1.3
+#   Repo URL: https://github.com/cx-gabriel-nieves/dast-pipeline-scan-helper (May not be publicly accessible)
 # 
 #  The following script will create an environment if it doesn't exist, then initiate a scan.
 #  If the environment already exists, it will simply initiate a scan.
